@@ -20,20 +20,20 @@
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
 #ifndef AP_SSID
-#  error "AP_SSID not defined — copy secrets.ini.example to secrets.ini"
+#error "AP_SSID not defined — copy secrets.ini.example to secrets.ini"
 #endif
 #ifndef AP_PASS
-#  error "AP_PASS not defined — copy secrets.ini.example to secrets.ini"
+#error "AP_PASS not defined — copy secrets.ini.example to secrets.ini"
 #endif
 #ifndef MQTT_HOST
-#  error "MQTT_HOST not defined — copy secrets.ini.example to secrets.ini"
+#error "MQTT_HOST not defined — copy secrets.ini.example to secrets.ini"
 #endif
 
-static const char *s_ap_ssid   = AP_SSID;
-static const char *s_ap_pass   = AP_PASS;
+static const char *s_ap_ssid = AP_SSID;
+static const char *s_ap_pass = AP_PASS;
 static const char *s_mqtt_host = MQTT_HOST;
-static const int   MQTT_PORT   = 1883;
-static const char *MQTT_ID     = "nodemcu-intercom";
+static const int MQTT_PORT = 1883;
+static const char *MQTT_ID = "nodemcu-intercom";
 
 static const char *TOPIC_RING = "intercom/ring";
 static const char *TOPIC_OPEN = "intercom/open";
