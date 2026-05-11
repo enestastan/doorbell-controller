@@ -8,14 +8,16 @@
 #define PIN_TOUCH    14 /* D5 → 1 kΩ → copper tape (OPEN button injection) */
 
 /* ── NA-DE V-BUS7 protocol constants ──────────────────────────────────────── */
-#define MY_ADDR       0x10
-#define CENTRAL_A     0x01 /* building door */
-#define CENTRAL_B     0x02 /* garden door   */
-#define H1_MARKER     0xE1
-#define CMD_RING      0xB0
-#define H2_IDLE       0xE2
-#define H2_OPEN       0x92
-#define TURNAROUND_US 130 /* µs between H1 end and H2 start */
+#define MY_ADDR      0x10
+#define CENTRAL_ADDR 0xFE
+#define CENTRAL_A    0x01 /* building door */
+#define CENTRAL_B    0x02 /* garden door   */
+
+#define CMD_PING_REQ   0xE1
+#define CMD_PING_REPLY 0xE2
+#define CMD_RING       0xB0
+#define CMD_OPEN       0x92
+
 #define OPEN_PULSE_MS 100 /* copper-tape pulse duration      */
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
@@ -50,14 +52,95 @@ static const char *TOPIC_DBG_UART_RECV = "debug/uart_recv";
 static const char *TOPIC_DBG_GPIO_STATE = "debug/gpio_state";
 #endif
 
+struct __attribute__((packed)) Message
+{
+    uint8_t cmd;  /* 0xE1 */
+    uint8_t zero; /* 0x00 */
+    uint8_t addr; /* 0x00..0x10, 0xFE */
+    uint8_t one;  /* 0x01 */
+    uint8_t footer;
+};
+_Static_assert(sizeof(Message) == 5, "Message struct must be exactly 5 bytes long");
+
+static Message PING_REQ = {CMD_PING_REQ, 0x00, MY_ADDR, 0x01, 0x00};
+static Message PING_REPLY_MON = {CMD_PING_REPLY, 0x00, MY_ADDR, 0x01, 0x02};
+static Message PING_REPLY_BUILDING = {CMD_PING_REPLY, 0x00, CENTRAL_ADDR, CENTRAL_A, 0x05};
+static Message PING_REPLY_GARDEN = {CMD_PING_REPLY, 0x00, CENTRAL_ADDR, CENTRAL_B, 0x05};
+static Message OPEN_REPLY_MON = {CMD_OPEN, 0x00, MY_ADDR, 0x01, 0x00};
+static Message RING_REQ_BUILDING = {CMD_PING_REQ, 0x00, CENTRAL_ADDR, CENTRAL_A, 0x00};
+static Message RING_REQ_GARDEN = {CMD_PING_REQ, 0x00, CENTRAL_ADDR, CENTRAL_B, 0x00};
+static Message RING_REPLY = {CMD_RING, 0x00, MY_ADDR, 0xFF, 0x00};
+
+/* ── ring buffer (16-byte, uint8, power-of-two wrap) ─────────────────────── */
+#define RB_SIZE 16u /* must be a power of two */
+#define RB_MASK (RB_SIZE - 1u)
+
+struct RingBuf
+{
+    uint8_t buf[RB_SIZE];
+    uint8_t head; /* read  index */
+    uint8_t tail; /* write index */
+    uint8_t count;
+};
+
+static inline bool rb_full (const RingBuf *rb)
+{
+    return rb->count == RB_SIZE;
+}
+static inline bool rb_empty (const RingBuf *rb)
+{
+    return rb->count == 0;
+}
+
+/* Always writes; when full, advances head to discard the oldest byte. */
+static inline void rb_push (RingBuf *rb, uint8_t b)
+{
+    rb->buf[rb->tail] = b;
+    rb->tail = (rb->tail + 1u) & RB_MASK;
+    if (rb_full(rb))
+        rb->head = (rb->head + 1u) & RB_MASK; /* drop oldest */
+    else
+        rb->count++;
+}
+
+/* Returns false if the buffer is empty; *out is untouched in that case. */
+static inline bool rb_pop (RingBuf *rb, uint8_t *out)
+{
+    if (rb_empty(rb))
+        return false;
+    *out = rb->buf[rb->head];
+    rb->head = (rb->head + 1u) & RB_MASK;
+    rb->count--;
+    return true;
+}
+
+/* Peek at the front byte without consuming it. */
+static inline bool rb_peek (const RingBuf *rb, uint8_t *out)
+{
+    if (rb_empty(rb))
+        return false;
+    *out = rb->buf[rb->head];
+    return true;
+}
+
+/* Peek at the back byte without consuming it. */
+static inline bool rb_peek_back (const RingBuf *rb, uint8_t *out)
+{
+    if (rb_empty(rb))
+        return false;
+    *out = rb->buf[rb->tail - 1u];
+    return true;
+}
+
 /* ── runtime state ────────────────────────────────────────────────────────── */
+static RingBuf s_ring_buffer = {}; /* general-purpose ring buffer, ready to use */
 static WiFiClient s_wifi;
 static PubSubClient s_mqtt(s_wifi);
 
 static volatile bool s_open_req = false;
-static uint8_t s_rx_buf[16];
-static uint8_t s_rx_len = 0;
-static uint32_t s_last_rx = 0;
+static uint8_t s_cmd_remaining = 0;
+static bool s_is_cmd_ring = false;
+
 
 /* ── RS-485 half-duplex transmit ──────────────────────────────────────────── */
 static void rs485_send (const uint8_t *data, uint8_t len)
@@ -70,52 +153,12 @@ static void rs485_send (const uint8_t *data, uint8_t len)
     digitalWrite(PIN_RS485_DE, LOW);
 }
 
-/* ── Send H2 response in the 130 µs turnaround window ────────────────────── */
-static void send_h2 (bool open)
-{
-    delayMicroseconds(TURNAROUND_US);
-    uint8_t h2[4] = {open ? (uint8_t)H2_OPEN : (uint8_t)H2_IDLE, 0x00, MY_ADDR, 0x01};
-    rs485_send(h2, 4);
-}
-
 /* ── Copper-tape capacitive injection (80–150 ms pulse) ──────────────────── */
 static void trigger_open_button (void)
 {
     digitalWrite(PIN_TOUCH, HIGH);
     delay(OPEN_PULSE_MS);
     digitalWrite(PIN_TOUCH, LOW);
-}
-
-/* ── Process a complete RS-485 frame ─────────────────────────────────────── */
-static void handle_frame (uint8_t *frame, uint8_t len)
-{
-    /* H1 poll addressed to our slot: send H2 (open or idle) */
-    if (len == 5 && frame[0] == H1_MARKER && frame[2] == MY_ADDR)
-    {
-        bool do_open = s_open_req;
-        if (s_open_req)
-            s_open_req = false;
-
-        send_h2(do_open);
-
-        if (do_open)
-        {
-            trigger_open_button();
-            s_mqtt.publish(TOPIC_STATUS, "{\"action\":\"opened\"}");
-        }
-        return;
-    }
-
-    /* 9-byte ring frame addressed to us */
-    if (len == 9 && frame[0] == H1_MARKER && frame[5] == CMD_RING && frame[7] == MY_ADDR)
-    {
-        char payload[48];
-        snprintf(payload,
-                 sizeof(payload),
-                 "{\"door\":\"%s\"}",
-                 frame[2] == CENTRAL_A ? "building" : "garden");
-        s_mqtt.publish(TOPIC_RING, payload);
-    }
 }
 
 /* ── (DEBUG) Parse "E1 00 10 01 00" or "E100100100" → raw bytes → RS-485 ── */
@@ -244,27 +287,39 @@ void loop (void)
     /* Accumulate incoming RS-485 bytes, discard until frame-start marker */
     while (Serial.available())
     {
-        uint8_t b = (uint8_t)Serial.read();
-        if (s_rx_len == 0 && b != H1_MARKER)
-            continue;
-        if (s_rx_len < (uint8_t)sizeof(s_rx_buf))
-            s_rx_buf[s_rx_len++] = b;
-        else
-            s_rx_len = 0;
-        s_last_rx = millis();
-    }
+        rb_push(&s_ring_buffer, (uint8_t)Serial.read());
+        uint8_t byte = 0;
+        if (rb_peek_back(&s_ring_buffer, &byte) && (byte == CMD_OPEN || byte == CMD_RING))
+        {
+            s_cmd_remaining = 3; /* expect 00 and ADDR bytes including CMD_OPEN */
+        }
 
-    /* Frame complete when no new bytes for >1 ms (inter-frame gap ~18 ms) */
-    if (s_rx_len > 0 && millis() - s_last_rx > 1)
-    {
-#ifdef DEBUG_COMMANDS
-        /* Forward raw frame as hex string so hub can relay to Telegram */
-        char hex[sizeof(s_rx_buf) * 3 + 1] = {0};
-        for (uint8_t i = 0; i < s_rx_len; i++)
-            sprintf(hex + i * 3, "%02X ", s_rx_buf[i]);
-        s_mqtt.publish(TOPIC_DBG_UART_RECV, hex);
-#endif
-        handle_frame(s_rx_buf, s_rx_len);
-        s_rx_len = 0;
+        if (byte == CMD_RING)
+        {
+            s_is_cmd_ring = true;
+        }
+
+        if (s_cmd_remaining > 0)
+        {
+            s_cmd_remaining--;
+            if (s_cmd_remaining == 0)
+            {
+                char payload[32] = {0};
+                if (rb_peek_back(&s_ring_buffer, &byte) && byte == MY_ADDR)
+                {
+                    if (s_is_cmd_ring)
+                    {
+                        snprintf(payload, sizeof(payload), "{\"door\":\"%s\"}", "building");
+                        s_mqtt.publish(TOPIC_RING, payload);
+                        s_is_cmd_ring = false;
+                    }
+                    else
+                    {
+                        snprintf(payload, sizeof(payload), "status: open_button_pressed");
+                        s_mqtt.publish(TOPIC_STATUS, payload);
+                    }
+                }
+            }
+        }
     }
 }
