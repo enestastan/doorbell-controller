@@ -322,4 +322,10 @@ void loop (void)
             }
         }
     }
+
+    if (s_open_req)
+    {
+        trigger_open_button();
+        s_open_req = false;
+    }
 }
