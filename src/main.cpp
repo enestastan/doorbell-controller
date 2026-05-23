@@ -37,20 +37,53 @@ static const char *s_mqtt_host = MQTT_HOST;
 static const int MQTT_PORT = 1883;
 static const char *MQTT_ID = "nodemcu-intercom";
 
-static const char *TOPIC_RING = "intercom/ring";
 static const char *TOPIC_OPEN = "intercom/open";
+static const char *TOPIC_HISTORY = "intercom/history";
+static const char *TOPIC_RING = "intercom/ring";
 static const char *TOPIC_STATUS = "intercom/status";
 
-#ifdef DEBUG_COMMANDS
-/* Published by hub → received by us */
-static const char *TOPIC_DBG_UART_SEND = "debug/uart_send";
-static const char *TOPIC_DBG_GPIO_SET = "debug/gpio_set";
-static const char *TOPIC_DBG_GPIO_GET = "debug/gpio_get";
-static const char *TOPIC_DBG_OPEN = "debug/open_door";
-/* Published by us → received by hub */
-static const char *TOPIC_DBG_UART_RECV = "debug/uart_recv";
-static const char *TOPIC_DBG_GPIO_STATE = "debug/gpio_state";
-#endif
+/* ── Configuration ─────────────────────────────────────────── */
+
+#define RING_CAPACITY 16 /* must be a power of 2 for fast modulo */
+#define FRAME_MAX     8  /* max payload bytes any command can request */
+typedef struct
+{
+    uint8_t buf[RING_CAPACITY];
+    uint32_t head;  /* index of the latest written byte     */
+    uint32_t count; /* how many valid bytes are stored      */
+} RingBuf;
+
+typedef enum
+{
+    SM_IDLE,     /* waiting for any byte                    */
+    SM_DISPATCH, /* examine latest byte, decide what to do  */
+    SM_WAIT_N,   /* collecting n more bytes                 */
+    SM_PROCESS,  /* full frame ready — call handler         */
+} SmState;
+
+typedef struct
+{
+    SmState state;
+    uint8_t cmd;              /* command byte that started the frame  */
+    uint8_t frame[FRAME_MAX]; /* assembled payload (oldest first)     */
+    uint8_t need;             /* bytes still expected                 */
+    uint8_t collected;        /* bytes collected so far               */
+} StateMachine;
+
+static inline bool ring_peek (const RingBuf *rb, uint32_t i, uint8_t *out);
+
+
+/* ── runtime state ────────────────────────────────────────────────────────── */
+static RingBuf rb;
+static StateMachine sm;
+static WiFiClient s_wifi;
+static PubSubClient s_mqtt(s_wifi);
+
+static volatile bool s_open_req = false;
+static volatile bool s_history_req = false;
+static uint8_t s_cmd_remaining = 0;
+static bool s_is_cmd_ring = false;
+
 
 struct __attribute__((packed)) Message
 {
@@ -71,86 +104,225 @@ static Message RING_REQ_BUILDING = {CMD_PING_REQ, 0x00, CENTRAL_ADDR, CENTRAL_A,
 static Message RING_REQ_GARDEN = {CMD_PING_REQ, 0x00, CENTRAL_ADDR, CENTRAL_B, 0x00};
 static Message RING_REPLY = {CMD_RING, 0x00, MY_ADDR, 0xFF, 0x00};
 
-/* ── ring buffer (16-byte, uint8, power-of-two wrap) ─────────────────────── */
-#define RB_SIZE 16u /* must be a power of two */
-#define RB_MASK (RB_SIZE - 1u)
+/* ── Command table ─────────────────────────────────────────── */
 
-struct RingBuf
+/*
+ * Map a command byte → how many additional bytes to collect.
+ * Return 0  for single-byte commands (no payload).
+ * Return -1 for unknown / ignored bytes.
+ */
+static int8_t cmd_payload_len (uint8_t cmd)
 {
-    uint8_t buf[RB_SIZE];
-    uint8_t head; /* read  index */
-    uint8_t tail; /* write index */
-    uint8_t count;
-};
-
-static inline bool rb_full (const RingBuf *rb)
-{
-    return rb->count == RB_SIZE;
-}
-static inline bool rb_empty (const RingBuf *rb)
-{
-    return rb->count == 0;
+    switch (cmd)
+    {
+    case CMD_RING:
+    case CMD_OPEN:
+        return 1; /* skip 00 and wait for addr byte */
+    default:
+        return -1; /* unknown — stay idle            */
+    }
 }
 
-/* Always writes; when full, advances head to discard the oldest byte. */
-static inline void rb_push (RingBuf *rb, uint8_t b)
+/*
+ * Called from your frame-handler — implement per command.
+ */
+static void sm_handle_frame (uint8_t cmd, const uint8_t *payload, uint8_t len)
 {
-    rb->buf[rb->tail] = b;
-    rb->tail = (rb->tail + 1u) & RB_MASK;
-    if (rb_full(rb))
-        rb->head = (rb->head + 1u) & RB_MASK; /* drop oldest */
+    char message[48] = {0};
+    uint8_t byte = 0;
+
+    if (s_history_req)
+    {
+        s_history_req = false;
+        snprintf(message, sizeof(message), "buffer:");
+        for (uint8_t i = 0; i < RING_CAPACITY; i++)
+        {
+            char b[4];
+            if (!ring_peek(&rb, i, &byte))
+            {
+                byte = 0xFF;
+            }
+            snprintf(b, sizeof(b), "%02X ", byte);
+            strncat(message, b, sizeof(message) - strlen(message) - 1);
+        }
+        s_mqtt.publish(TOPIC_STATUS, message);
+    }
+
+    if (CMD_RING == cmd)
+    {
+        if (payload[0] == MY_ADDR)
+        {
+            if (ring_peek(&rb, 3, &byte))
+            {
+                if (byte == CENTRAL_A)
+                {
+                    snprintf(message, sizeof(message), "{\"door\":\"building\"}");
+                }
+                else if (byte == CENTRAL_B)
+                {
+                    snprintf(message, sizeof(message), "{\"door\":\"garden\"}");
+                }
+                else
+                {
+                    snprintf(message, sizeof(message), "{\"door\":\"unknown\"}");
+                }
+            }
+            s_mqtt.publish(TOPIC_RING, message);
+        }
+        else
+        {
+            snprintf(message, sizeof(message), "ring for addr: %d", payload[0]);
+            s_mqtt.publish(TOPIC_STATUS, message);
+        }
+    }
+    else if (CMD_OPEN == cmd)
+    {
+        if (payload[0] == MY_ADDR)
+        {
+            snprintf(message, sizeof(message), "open button pressed.");
+        }
+        else
+        {
+            snprintf(message, sizeof(message), "open pressed for addr: %d", payload[0]);
+        }
+        s_mqtt.publish(TOPIC_STATUS, message);
+    }
     else
+    {
+        snprintf(message, sizeof(message), "unknown command: %02X", cmd);
+        s_mqtt.publish(TOPIC_STATUS, message);
+    }
+}
+
+
+/* ── Ring buffer ───────────────────────────────────────────── */
+
+/* Initialize / reset */
+static inline void ring_init (RingBuf *rb)
+{
+    memset(rb, 0, sizeof(*rb));
+}
+
+/* Write one byte (overwrites oldest when full — sliding window) */
+static inline void ring_push (RingBuf *rb, uint8_t byte)
+{
+    rb->head = (rb->head + 1) & (RING_CAPACITY - 1);
+    rb->buf[rb->head] = byte;
+    if (rb->count < RING_CAPACITY)
         rb->count++;
 }
 
-/* Returns false if the buffer is empty; *out is untouched in that case. */
-static inline bool rb_pop (RingBuf *rb, uint8_t *out)
+/*
+ * Read byte at logical offset i from the latest:
+ *   i=0 → latest byte (head)
+ *   i=1 → one before, etc.
+ * Returns false if i is out of the valid window.
+ */
+static inline bool ring_peek (const RingBuf *rb, uint32_t i, uint8_t *out)
 {
-    if (rb_empty(rb))
+    if (i >= rb->count)
         return false;
-    *out = rb->buf[rb->head];
-    rb->head = (rb->head + 1u) & RB_MASK;
-    rb->count--;
+    *out = rb->buf[(rb->head - i + RING_CAPACITY) & (RING_CAPACITY - 1)];
     return true;
 }
 
-/* Peek at the front byte without consuming it. */
-static inline bool rb_peek (const RingBuf *rb, uint8_t *out)
+
+/* ── State machine ─────────────────────────────────────────── */
+
+
+static inline void sm_init (StateMachine *sm)
 {
-    if (rb_empty(rb))
-        return false;
-    *out = rb->buf[rb->head];
-    return true;
+    memset(sm, 0, sizeof(*sm));
+    sm->state = SM_IDLE;
 }
 
-/* Peek at the back byte without consuming it. */
-static inline bool rb_peek_back (const RingBuf *rb, uint8_t *out)
+
+/*
+ * Drive the state machine with one new byte.
+ * Call this every time ring_push() is called.
+ */
+void sm_process_byte (StateMachine *sm, const RingBuf *rb)
 {
-    if (rb_empty(rb))
-        return false;
-    *out = rb->buf[rb->tail - 1u];
-    return true;
+    uint8_t latest;
+
+    switch (sm->state)
+    {
+    case SM_IDLE:
+        /* fall straight through to DISPATCH on every new byte */
+        sm->state = SM_DISPATCH;
+        /* FALLTHROUGH */
+
+    case SM_DISPATCH:
+    {
+        if (!ring_peek(rb, 0, &latest))
+            break;
+
+        int8_t n = cmd_payload_len(latest);
+        if (n < 0)
+        {
+            /* unknown byte — stay / return to idle */
+            sm->state = SM_IDLE;
+            break;
+        }
+        sm->cmd = latest;
+        sm->collected = 0;
+        sm->need = (uint8_t)n;
+
+        if (sm->need == 0)
+        {
+            sm->state = SM_PROCESS; /* zero-payload: handle immediately */
+        }
+        else
+        {
+            sm->state = SM_WAIT_N;
+        }
+        break;
+    }
+
+    case SM_WAIT_N:
+    {
+        /*
+             * A new byte just arrived (it's already in the ring).
+             * Collect into frame[], oldest first:
+             *   the byte at offset `need - collected` is what we want next
+             *   (because latest byte is offset 0, the one before is offset 1, …)
+             */
+        uint8_t byte;
+
+        /* pull the newly arrived byte into the payload frame */
+        if (!ring_peek(rb, 0, &byte))
+            break;
+
+        sm->frame[sm->collected++] = byte;
+
+        if (sm->collected >= sm->need)
+        {
+            sm->state = SM_PROCESS;
+        }
+        break;
+    }
+
+    case SM_PROCESS:
+        sm_handle_frame(sm->cmd, sm->frame, sm->collected);
+        sm_init(sm); /* reset — ready for next frame */
+        sm->state = SM_IDLE;
+        break;
+    }
 }
 
-/* ── runtime state ────────────────────────────────────────────────────────── */
-static RingBuf s_ring_buffer = {}; /* general-purpose ring buffer, ready to use */
-static WiFiClient s_wifi;
-static PubSubClient s_mqtt(s_wifi);
+/* ── Public API ────────────────────────────────────────────── */
 
-static volatile bool s_open_req = false;
-static uint8_t s_cmd_remaining = 0;
-static bool s_is_cmd_ring = false;
-
-
-/* ── RS-485 half-duplex transmit ──────────────────────────────────────────── */
-static void rs485_send (const uint8_t *data, uint8_t len)
+/*
+ * Call this from your UART ISR or read loop.
+ */
+void serial_receive_byte (RingBuf *rb, StateMachine *sm, uint8_t byte)
 {
-    digitalWrite(PIN_RS485_DE, HIGH);
-    delayMicroseconds(4); /* 1-bit settling */
-    Serial.write(data, len);
-    Serial.flush(); /* wait for last stop bit to leave shift reg */
-    delayMicroseconds(4);
-    digitalWrite(PIN_RS485_DE, LOW);
+    if (byte == 0x00)
+    {
+        return;
+    }
+    ring_push(rb, byte);
+    sm_process_byte(sm, rb);
 }
 
 /* ── Copper-tape capacitive injection (80–150 ms pulse) ──────────────────── */
@@ -161,28 +333,6 @@ static void trigger_open_button (void)
     digitalWrite(PIN_TOUCH, LOW);
 }
 
-/* ── (DEBUG) Parse "E1 00 10 01 00" or "E100100100" → raw bytes → RS-485 ── */
-#ifdef DEBUG_COMMANDS
-static void debug_uart_send (const char *hex)
-{
-    uint8_t buf[32];
-    uint8_t len = 0;
-    const char *p = hex;
-    while (*p && len < (uint8_t)sizeof(buf))
-    {
-        while (*p == ' ' || *p == ':')
-            p++;
-        if (!*p)
-            break;
-        char b[3] = {p[0], p[1] ? p[1] : '0', '\0'};
-        buf[len++] = (uint8_t)strtoul(b, NULL, 16);
-        p += (p[1] ? 2 : 1);
-    }
-    if (len > 0)
-        rs485_send(buf, len);
-}
-#endif
-
 /* ── MQTT message callback ─────────────────────────────────────────────────── */
 static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
 {
@@ -191,42 +341,11 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
         s_open_req = true;
         return;
     }
-
-#ifdef DEBUG_COMMANDS
-    char msg[80] = {0};
-    unsigned int n = plen < sizeof(msg) - 1 ? plen : sizeof(msg) - 1;
-    memcpy(msg, payload, n);
-
-    if (strcmp(topic, TOPIC_DBG_UART_SEND) == 0)
+    else if (strcmp(topic, TOPIC_HISTORY) == 0)
     {
-        /* Send arbitrary hex bytes over RS-485 UART for USB/UART loopback test */
-        debug_uart_send(msg);
+        s_history_req = true;
+        return;
     }
-    else if (strcmp(topic, TOPIC_DBG_GPIO_SET) == 0)
-    {
-        /* Payload: "pin,value" e.g. "14,1" — set any GPIO HIGH or LOW */
-        int pin = 0, val = 0;
-        if (sscanf(msg, "%d,%d", &pin, &val) == 2)
-        {
-            pinMode(pin, OUTPUT);
-            digitalWrite(pin, val ? HIGH : LOW);
-        }
-    }
-    else if (strcmp(topic, TOPIC_DBG_GPIO_GET) == 0)
-    {
-        /* Payload: "pin" — read GPIO and publish state back */
-        int pin = atoi(msg);
-        int state = digitalRead(pin);
-        char resp[24];
-        snprintf(resp, sizeof(resp), "%d,%d", pin, state);
-        s_mqtt.publish(TOPIC_DBG_GPIO_STATE, resp);
-    }
-    else if (strcmp(topic, TOPIC_DBG_OPEN) == 0)
-    {
-        /* Force door open sequence without waiting for ring */
-        s_open_req = true;
-    }
-#endif
 }
 
 /* ── WiFi connect (blocks up to 15 s) ────────────────────────────────────── */
@@ -253,12 +372,7 @@ static void mqtt_connect (void)
         return;
 
     s_mqtt.subscribe(TOPIC_OPEN);
-#ifdef DEBUG_COMMANDS
-    s_mqtt.subscribe(TOPIC_DBG_UART_SEND);
-    s_mqtt.subscribe(TOPIC_DBG_GPIO_SET);
-    s_mqtt.subscribe(TOPIC_DBG_GPIO_GET);
-    s_mqtt.subscribe(TOPIC_DBG_OPEN);
-#endif
+    s_mqtt.subscribe(TOPIC_HISTORY);
 }
 
 /* ── Arduino setup ────────────────────────────────────────────────────────── */
@@ -273,6 +387,9 @@ void setup (void)
 
     wifi_connect();
     mqtt_connect();
+
+    ring_init(&rb);
+    sm_init(&sm);
 }
 
 /* ── Arduino loop ─────────────────────────────────────────────────────────── */
@@ -284,43 +401,10 @@ void loop (void)
         mqtt_connect();
     s_mqtt.loop();
 
-    /* Accumulate incoming RS-485 bytes, discard until frame-start marker */
+    /* Accumulate incoming RS-485 bytes */
     while (Serial.available())
     {
-        rb_push(&s_ring_buffer, (uint8_t)Serial.read());
-        uint8_t byte = 0;
-        if (rb_peek_back(&s_ring_buffer, &byte) && (byte == CMD_OPEN || byte == CMD_RING))
-        {
-            s_cmd_remaining = 3; /* expect 00 and ADDR bytes including CMD_OPEN */
-        }
-
-        if (byte == CMD_RING)
-        {
-            s_is_cmd_ring = true;
-        }
-
-        if (s_cmd_remaining > 0)
-        {
-            s_cmd_remaining--;
-            if (s_cmd_remaining == 0)
-            {
-                char payload[32] = {0};
-                if (rb_peek_back(&s_ring_buffer, &byte) && byte == MY_ADDR)
-                {
-                    if (s_is_cmd_ring)
-                    {
-                        snprintf(payload, sizeof(payload), "{\"door\":\"%s\"}", "building");
-                        s_mqtt.publish(TOPIC_RING, payload);
-                        s_is_cmd_ring = false;
-                    }
-                    else
-                    {
-                        snprintf(payload, sizeof(payload), "status: open_button_pressed");
-                        s_mqtt.publish(TOPIC_STATUS, payload);
-                    }
-                }
-            }
-        }
+        serial_receive_byte(&rb, &sm, (uint8_t)Serial.read());
     }
 
     if (s_open_req)
