@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <PubSubClient.h>
 
@@ -18,7 +19,8 @@
 #define CMD_RING       0xB0
 #define CMD_OPEN       0x92
 
-#define OPEN_PULSE_MS 100 /* copper-tape pulse duration      */
+#define OPEN_PULSE_MS     100 /* copper-tape pulse duration      */
+#define EEPROM_RESET_ADDR 0   /* uint32_t reset counter at byte 0 */
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
 #ifndef AP_SSID
@@ -39,6 +41,8 @@ static const char *MQTT_ID = "nodemcu-intercom";
 
 static const char *TOPIC_OPEN = "intercom/open";
 static const char *TOPIC_HISTORY = "intercom/history";
+static const char *TOPIC_MODE = "intercom/mode";
+
 static const char *TOPIC_RING = "intercom/ring";
 static const char *TOPIC_STATUS = "intercom/status";
 
@@ -81,6 +85,7 @@ static PubSubClient s_mqtt(s_wifi);
 
 static volatile bool s_open_req = false;
 static volatile bool s_history_req = false;
+static volatile bool s_mode_all = false;
 static uint8_t s_cmd_remaining = 0;
 static bool s_is_cmd_ring = false;
 
@@ -129,6 +134,7 @@ static int8_t cmd_payload_len (uint8_t cmd)
 static void sm_handle_frame (uint8_t cmd, const uint8_t *payload, uint8_t len)
 {
     char message[48] = {0};
+    char door[16] = "unknown";
     uint8_t byte = 0;
 
     if (s_history_req)
@@ -148,43 +154,32 @@ static void sm_handle_frame (uint8_t cmd, const uint8_t *payload, uint8_t len)
         s_mqtt.publish(TOPIC_STATUS, message);
     }
 
+    if (!s_mode_all && payload[0] != MY_ADDR)
+    {
+        snprintf(message, sizeof(message), "ignoring cmd %02X for addr %d", cmd, payload[0]);
+        s_mqtt.publish(TOPIC_STATUS, message);
+        return;
+    }
+
     if (CMD_RING == cmd)
     {
-        if (payload[0] == MY_ADDR)
+        if (ring_peek(&rb, 3, &byte))
         {
-            if (ring_peek(&rb, 3, &byte))
+            if (byte == CENTRAL_A)
             {
-                if (byte == CENTRAL_A)
-                {
-                    snprintf(message, sizeof(message), "{\"door\":\"building\"}");
-                }
-                else if (byte == CENTRAL_B)
-                {
-                    snprintf(message, sizeof(message), "{\"door\":\"garden\"}");
-                }
-                else
-                {
-                    snprintf(message, sizeof(message), "{\"door\":\"unknown\"}");
-                }
+                strncpy(door, "building", sizeof(door) - 1);
             }
-            s_mqtt.publish(TOPIC_RING, message);
+            else if (byte == CENTRAL_B)
+            {
+                strncpy(door, "garden", sizeof(door) - 1);
+            }
         }
-        else
-        {
-            snprintf(message, sizeof(message), "ring for addr: %d", payload[0]);
-            s_mqtt.publish(TOPIC_STATUS, message);
-        }
+        snprintf(message, sizeof(message), "{\"door\":\"%s\", \"addr\":\"%d\"}", door, payload[0]);
+        s_mqtt.publish(TOPIC_RING, message);
     }
     else if (CMD_OPEN == cmd)
     {
-        if (payload[0] == MY_ADDR)
-        {
-            snprintf(message, sizeof(message), "open button pressed.");
-        }
-        else
-        {
-            snprintf(message, sizeof(message), "open pressed for addr: %d", payload[0]);
-        }
+        snprintf(message, sizeof(message), "open pressed for addr: %d", payload[0]);
         s_mqtt.publish(TOPIC_STATUS, message);
     }
     else
@@ -346,6 +341,14 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
         s_history_req = true;
         return;
     }
+    else if (strcmp(topic, TOPIC_MODE) == 0)
+    {
+        if (plen == 3 && memcmp(payload, "all", 3) == 0)
+            s_mode_all = true;
+        else if (plen == 2 && memcmp(payload, "me", 2) == 0)
+            s_mode_all = false;
+        return;
+    }
 }
 
 /* ── WiFi connect (blocks up to 15 s) ────────────────────────────────────── */
@@ -373,6 +376,7 @@ static void mqtt_connect (void)
 
     s_mqtt.subscribe(TOPIC_OPEN);
     s_mqtt.subscribe(TOPIC_HISTORY);
+    s_mqtt.subscribe(TOPIC_MODE);
 }
 
 /* ── Arduino setup ────────────────────────────────────────────────────────── */
@@ -385,11 +389,27 @@ void setup (void)
 
     Serial.begin(250000); /* RS-485 bus baud rate — exact on ESP8266 */
 
+    EEPROM.begin(sizeof(uint32_t));
+    uint32_t reset_count = 0;
+    EEPROM.get(EEPROM_RESET_ADDR, reset_count);
+    reset_count++;
+    EEPROM.put(EEPROM_RESET_ADDR, reset_count);
+    EEPROM.commit();
+
     wifi_connect();
     mqtt_connect();
 
     ring_init(&rb);
     sm_init(&sm);
+
+    char status[96];
+    snprintf(status,
+             sizeof(status),
+             "Doorbell Controller\nVersion: v%s\nReset Count: %d\nReset Reason: %s",
+             FW_VERSION,
+             reset_count,
+             ESP.getResetReason().c_str());
+    s_mqtt.publish(TOPIC_STATUS, status);
 }
 
 /* ── Arduino loop ─────────────────────────────────────────────────────────── */
