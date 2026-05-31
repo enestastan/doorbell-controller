@@ -156,8 +156,6 @@ static void sm_handle_frame (uint8_t cmd, const uint8_t *payload, uint8_t len)
 
     if (!s_mode_all && payload[0] != MY_ADDR)
     {
-        snprintf(message, sizeof(message), "ignoring cmd %02X for addr %d", cmd, payload[0]);
-        s_mqtt.publish(TOPIC_STATUS, message);
         return;
     }
 
