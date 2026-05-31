@@ -402,7 +402,7 @@ void setup (void)
     ring_init(&rb);
     sm_init(&sm);
 
-    char status[96];
+    char status[128] = {0};
     snprintf(status,
              sizeof(status),
              "Doorbell Controller\nVersion: v%s\nReset Count: %d\nReset Reason: %s",
