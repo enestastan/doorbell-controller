@@ -402,10 +402,10 @@ void setup (void)
     ring_init(&rb);
     sm_init(&sm);
 
-    char status[128] = {0};
+    char status[256] = {0};
     snprintf(status,
              sizeof(status),
-             "Doorbell Controller\nVersion: v%s\nReset Count: %d\nReset Reason: %s",
+             "Doorbell Controller\nVersion: %s\nReset Count: %d\nReset Reason: %s",
              FW_VERSION,
              reset_count,
              ESP.getResetReason().c_str());
