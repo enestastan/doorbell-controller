@@ -172,7 +172,7 @@ static void sm_handle_frame (uint8_t cmd, const uint8_t *payload, uint8_t len)
                 strncpy(door, "garden", sizeof(door) - 1);
             }
         }
-        snprintf(message, sizeof(message), "{\"door\":\"%s\", \"addr\":\"%d\"}", door, payload[0]);
+        snprintf(message, sizeof(message), "{\"door\":\"%s\", \"addr\": %d}", door, payload[0]);
         s_mqtt.publish(TOPIC_RING, message);
     }
     else if (CMD_OPEN == cmd)
