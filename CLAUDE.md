@@ -1,0 +1,90 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+A NodeMCU v2 (ESP8266/ESP-12F) firmware that acts as a smart intercom bridge. It sits on the NA-DE V-BUS7 RS-485 intercom bus, detects doorbell rings, and exposes control via MQTT. The physical monitor remains connected and operational alongside it.
+
+**Two-device system:**
+- **NodeMCU v2** (this repo): firmware that passively listens on the RS-485 bus and capacitively injects an OPEN button press via copper tape on the ATA2508 touch controller
+- **ESP32-C6** (separate repo): acts as WiFi AP + STA and runs Mosquitto MQTT broker at `192.168.4.1:1883`
+
+## Build System
+
+This project uses **PlatformIO** (not Arduino IDE).
+
+```bash
+# Build
+pio run
+
+# Build and upload via USB
+pio run --target upload
+
+# Monitor serial output
+pio device monitor
+
+# Build + upload + monitor
+pio run --target upload && pio device monitor
+```
+
+The firmware version is injected at build time via `get_version.py` as `FW_VERSION` using `git describe --tags --always --dirty`.
+
+## Secrets Setup
+
+Credentials are **not committed**. Copy the format from the committed `secrets.ini` (which contains real values for this project) — or create it fresh:
+
+```ini
+; gitignored — do not commit
+
+[secrets]
+build_flags =
+    -DAP_SSID=\"<wifi-ssid>\"
+    -DAP_PASS=\"<wifi-password>\"
+    -DMQTT_HOST=\"<mqtt-broker-ip>\"
+```
+
+The build will fail with a `#error` if any of the three defines are missing.
+
+## Code Style
+
+Formatting is enforced by `.clang-format` (LLVM base, 4-space indent, Allman braces, 100-col limit). Run before committing:
+
+```bash
+clang-format -i src/main.cpp
+```
+
+## Architecture
+
+All firmware lives in `src/main.cpp`. Key components:
+
+### RS-485 / V-BUS7 Protocol
+- **Baud rate**: 250,000 (8N1) — exact clock division on ESP8266, 0% error
+- **Bus direction**: GPIO12 (D6) controls MAX485 DE+/RE (LOW=RX, HIGH=TX)
+- **Receive mode**: default; NodeMCU is in TX mode for only ~200 µs every ~173 ms
+- Null bytes (`0x00`) are dropped before entering the ring buffer; `0xFF` (bus idle) passes through
+
+### Ring Buffer + State Machine
+- `RingBuf` (16-byte circular, power-of-2 for fast modulo): stores the raw RS-485 byte stream; `ring_peek(i)` reads offset `i` back from head
+- `StateMachine` (SM_IDLE → SM_DISPATCH → SM_WAIT_N → SM_PROCESS): driven byte-by-byte via `sm_process_byte()`, called from `serial_receive_byte()` in the `loop()` read path
+- `cmd_payload_len()` maps command bytes to expected payload length; unknown commands return -1 (reset to idle)
+- `sm_handle_frame()` is the frame handler: publishes to MQTT and checks the ring buffer directly (via `ring_peek`) to determine door source for ring events
+
+### MQTT Topics
+| Topic | Direction | Purpose |
+|-------|-----------|---------|
+| `intercom/ring` | publish | JSON `{"door":"building"/"garden", "addr": N}` on doorbell press |
+| `intercom/open` | subscribe | triggers GPIO14 copper-tape pulse to open door |
+| `intercom/status` | publish | boot message (version, reset count, reset reason) and debug |
+| `intercom/history` | subscribe | dumps ring buffer contents to `intercom/status` |
+| `intercom/mode` | subscribe | `"all"` = report all addresses; `"me"` = only `MY_ADDR` (0x10) |
+
+### Open Door Mechanism
+Publishing to `intercom/open` sets `s_open_req = true`. The main `loop()` checks this flag and calls `trigger_open_button()`, which pulses GPIO14 HIGH for `OPEN_PULSE_MS` (100 ms) to capacitively simulate a finger press on the ATA2508 button controller.
+
+### Protocol Details
+See `nade_vbus_protocol.md` for the full reverse-engineered protocol reference including frame formats, timing, address map, and hardware wiring. Key facts:
+- Ring event: central substitutes `0xB0` for `0xE2` in its response byte
+- Open event: monitor substitutes `0x92` for `0xE2` in its response
+- Apartment address: `0x10` (apt); central A (building door): `0xFE 0x01`; central B (garden): `0xFE 0x02`
+- EEPROM byte 0 stores a persistent reset counter (uint32_t)
