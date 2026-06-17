@@ -326,17 +326,21 @@ void serial_receive_byte (RingBuf *rb, StateMachine *sm, uint8_t byte)
 /* ── SG90 servo button press ─────────────────────────────────────────────── */
 static void trigger_open_button (void)
 {
+    char message[24] = {0};
     analogWrite(PIN_SERVO, SERVO_PRESS);
     delay(SERVO_TRAVEL_MS);
     delay(OPEN_PULSE_MS);
     analogWrite(PIN_SERVO, SERVO_REST);
     delay(SERVO_TRAVEL_MS);
     analogWrite(PIN_SERVO, 0); /* stop PWM to prevent jitter at rest */
+    snprintf(message, sizeof(message), "Open button triggered");
+    s_mqtt.publish(TOPIC_STATUS, message);
 }
 
 /* ── MQTT message callback ─────────────────────────────────────────────────── */
 static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
 {
+    char message[24] = {0};
     if (strcmp(topic, TOPIC_OPEN) == 0)
     {
         s_open_req = true;
@@ -345,6 +349,8 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
     else if (strcmp(topic, TOPIC_HISTORY) == 0)
     {
         s_history_req = true;
+        snprintf(message, sizeof(message), "History requested.");
+        s_mqtt.publish(TOPIC_STATUS, message);
         return;
     }
     else if (strcmp(topic, TOPIC_MODE) == 0)
@@ -353,6 +359,9 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
             s_mode_all = true;
         else if (plen == 2 && memcmp(payload, "me", 2) == 0)
             s_mode_all = false;
+
+        snprintf(message, sizeof(message), "Mode all: %s", s_mode_all ? "enabled" : "disabled");
+        s_mqtt.publish(TOPIC_STATUS, message);
         return;
     }
 }
