@@ -47,6 +47,7 @@ static const char *MQTT_ID = "intercom";
 static const char *TOPIC_OPEN = "intercom/open";
 static const char *TOPIC_HISTORY = "intercom/history";
 static const char *TOPIC_MODE = "intercom/mode";
+static const char *TOPIC_RESET = "intercom/reset";
 
 static const char *TOPIC_RING = "intercom/ring";
 static const char *TOPIC_STATUS = "intercom/status";
@@ -91,6 +92,7 @@ static PubSubClient s_mqtt(s_wifi);
 static volatile bool s_open_req = false;
 static volatile bool s_history_req = false;
 static volatile bool s_mode_all = false;
+static volatile bool s_reset_req = false;
 static uint8_t s_cmd_remaining = 0;
 static bool s_is_cmd_ring = false;
 
@@ -364,6 +366,11 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
         s_mqtt.publish(TOPIC_STATUS, message);
         return;
     }
+    else if (strcmp(topic, TOPIC_RESET) == 0)
+    {
+        s_reset_req = true;
+        return;
+    }
 }
 
 /* ── WiFi connect (blocks up to 15 s) ────────────────────────────────────── */
@@ -428,6 +435,7 @@ static void mqtt_connect (void)
     s_mqtt.subscribe(TOPIC_OPEN);
     s_mqtt.subscribe(TOPIC_HISTORY);
     s_mqtt.subscribe(TOPIC_MODE);
+    s_mqtt.subscribe(TOPIC_RESET);
 }
 
 /* ── Arduino setup ────────────────────────────────────────────────────────── */
@@ -486,5 +494,14 @@ void loop (void)
     {
         trigger_open_button();
         s_open_req = false;
+    }
+
+    if (s_reset_req)
+    {
+        s_reset_req = false;
+        s_mqtt.publish(TOPIC_STATUS, "Rebooting...");
+        s_mqtt.loop(); /* flush the outgoing publish before we reset */
+        delay(200);
+        ESP.restart();
     }
 }

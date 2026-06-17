@@ -80,6 +80,7 @@ All firmware lives in `src/main.cpp`. Key components:
 | `intercom/status` | publish | boot message (version, reset count, reset reason) and debug |
 | `intercom/history` | subscribe | dumps ring buffer contents to `intercom/status` |
 | `intercom/mode` | subscribe | `"all"` = report all addresses; `"me"` = only `MY_ADDR` (0x10) |
+| `intercom/reset` | subscribe | reboots the NodeMCU via `ESP.restart()` (publishes `"Rebooting..."` to `intercom/status` first) |
 
 ### Open Door Mechanism
 Publishing to `intercom/open` sets `s_open_req = true`. The main `loop()` checks this flag and calls `trigger_open_button()`, which pulses GPIO14 HIGH for `OPEN_PULSE_MS` (100 ms) to capacitively simulate a finger press on the ATA2508 button controller.
