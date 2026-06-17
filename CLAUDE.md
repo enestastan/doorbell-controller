@@ -8,7 +8,9 @@ A NodeMCU v2 (ESP8266/ESP-12F) firmware that acts as a smart intercom bridge. It
 
 **Two-device system:**
 - **NodeMCU v2** (this repo): firmware that passively listens on the RS-485 bus and capacitively injects an OPEN button press via copper tape on the ATA2508 touch controller
-- **ESP32-C6** (separate repo): acts as WiFi AP + STA and runs Mosquitto MQTT broker at `192.168.4.1:1883`
+- **ESP32-C6** (separate repo): runs the MQTT broker on port 1883 and advertises it over mDNS as the `_mqtt._tcp` service
+
+Both devices join the **same home WiFi network**. The NodeMCU discovers the broker via mDNS service discovery (`_mqtt._tcp`) rather than a fixed IP, so it keeps working when the C6's router-assigned address changes. `MQTT_HOST` may also be set to a literal IP to skip discovery.
 
 ## Build System
 
@@ -39,12 +41,12 @@ Credentials are **not committed**. Copy the format from the committed `secrets.i
 
 [secrets]
 build_flags =
-    -DAP_SSID=\"<wifi-ssid>\"
-    -DAP_PASS=\"<wifi-password>\"
-    -DMQTT_HOST=\"<mqtt-broker-ip>\"
+    -DWIFI_SSID=\"<home-wifi-ssid>\"
+    -DWIFI_PASS=\"<home-wifi-password>\"
+    -DMQTT_HOST=\"mydevice.local\"
 ```
 
-The build will fail with a `#error` if any of the three defines are missing.
+`WIFI_SSID`/`WIFI_PASS` are the home WiFi credentials. `MQTT_HOST` is either a literal broker IP or any non-IP value (e.g. `mydevice.local`) to trigger mDNS `_mqtt._tcp` discovery. The build will fail with a `#error` if any of the three defines are missing.
 
 ## Code Style
 

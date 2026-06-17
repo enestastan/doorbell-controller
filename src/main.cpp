@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <EEPROM.h>
 #include <ESP8266WiFi.h>
+#include <ESP8266mDNS.h>
 #include <PubSubClient.h>
 
 /* ── pin definitions ──────────────────────────────────────────────────────── */
@@ -26,21 +27,22 @@
 #define EEPROM_RESET_ADDR 0   /* uint32_t reset counter at byte 0 */
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
-#ifndef AP_SSID
-#error "AP_SSID not defined — copy secrets.ini.example to secrets.ini"
+#ifndef WIFI_SSID
+#error "WIFI_SSID not defined — copy secrets.ini.example to secrets.ini"
 #endif
-#ifndef AP_PASS
-#error "AP_PASS not defined — copy secrets.ini.example to secrets.ini"
+#ifndef WIFI_PASS
+#error "WIFI_PASS not defined — copy secrets.ini.example to secrets.ini"
 #endif
 #ifndef MQTT_HOST
 #error "MQTT_HOST not defined — copy secrets.ini.example to secrets.ini"
 #endif
 
-static const char *s_ap_ssid = AP_SSID;
-static const char *s_ap_pass = AP_PASS;
+static const char *s_wifi_ssid = WIFI_SSID;
+static const char *s_wifi_pass = WIFI_PASS;
+/* MQTT_HOST may be a literal IP or an mDNS name (e.g. "mydevice" / "mydevice.local") */
 static const char *s_mqtt_host = MQTT_HOST;
 static const int MQTT_PORT = 1883;
-static const char *MQTT_ID = "nodemcu-intercom";
+static const char *MQTT_ID = "intercom";
 
 static const char *TOPIC_OPEN = "intercom/open";
 static const char *TOPIC_HISTORY = "intercom/history";
@@ -359,16 +361,52 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
 static void wifi_connect (void)
 {
     WiFi.mode(WIFI_STA);
-    WiFi.begin(s_ap_ssid, s_ap_pass);
+    WiFi.begin(s_wifi_ssid, s_wifi_pass);
     uint32_t t = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t < 15000)
         delay(500);
+
+    /* (re)start mDNS so we can resolve the broker by name on the home LAN.
+       The router-assigned broker IP can change, so we look it up each connect. */
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        MDNS.end();
+        MDNS.begin(MQTT_ID);
+    }
+}
+
+/* Resolve the broker endpoint.  If MQTT_HOST is a literal IP we use it with the
+   default port; otherwise we discover the broker on the home LAN via mDNS
+   service discovery (the C6 advertises "_mqtt._tcp").  This survives the C6's
+   router-assigned IP changing.  Returns false if discovery was needed but found
+   nothing, so the caller retries on the next loop. */
+static bool resolve_broker (IPAddress &ip, uint16_t &port)
+{
+    if (ip.fromString(s_mqtt_host)) /* literal IP — use as-is */
+    {
+        port = MQTT_PORT;
+        return true;
+    }
+
+    uint32_t n = MDNS.queryService("mqtt", "tcp");
+    if (n == 0)
+        return false;
+
+    ip = MDNS.answerIP(0);
+    port = MDNS.answerPort(0);
+    MDNS.removeQuery();
+    return true;
 }
 
 /* ── MQTT connect (up to 5 attempts) ─────────────────────────────────────── */
 static void mqtt_connect (void)
 {
-    s_mqtt.setServer(s_mqtt_host, MQTT_PORT);
+    IPAddress broker;
+    uint16_t broker_port;
+    if (!resolve_broker(broker, broker_port))
+        return; /* broker not resolved yet — retry on next loop */
+
+    s_mqtt.setServer(broker, broker_port);
     s_mqtt.setCallback(mqtt_cb);
     for (int i = 0; i < 5 && !s_mqtt.connected(); i++)
     {
@@ -424,6 +462,7 @@ void loop (void)
 {
     if (WiFi.status() != WL_CONNECTED)
         wifi_connect();
+    MDNS.update();
     if (!s_mqtt.connected())
         mqtt_connect();
     s_mqtt.loop();
