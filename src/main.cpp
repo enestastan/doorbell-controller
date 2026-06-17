@@ -5,8 +5,8 @@
 
 /* ── pin definitions ──────────────────────────────────────────────────────── */
 /* GPIO1=TX and GPIO3=RX are the RS-485 UART (Arduino Serial).               */
-#define PIN_RS485_DE 12 /* D6 → MAX485 DE + /RE                             */
-#define PIN_TOUCH    14 /* D5 → 1 kΩ → copper tape (OPEN button injection) */
+#define PIN_RS485_DE 12 /* D6 → MAX485 DE + /RE       */
+#define PIN_SERVO    5  /* D1 → SG90 signal wire      */
 
 /* ── NA-DE V-BUS7 protocol constants ──────────────────────────────────────── */
 #define MY_ADDR      0x10
@@ -19,7 +19,10 @@
 #define CMD_RING       0xB0
 #define CMD_OPEN       0x92
 
-#define OPEN_PULSE_MS     100 /* copper-tape pulse duration      */
+#define OPEN_PULSE_MS     100 /* button hold duration (ms)       */
+#define SERVO_REST        10  /* ~0°  — arm lifted off button    */
+#define SERVO_PRESS       110 /* ~90° — arm pressing button      */
+#define SERVO_TRAVEL_MS   500 /* SG90 travel time to full swing  */
 #define EEPROM_RESET_ADDR 0   /* uint32_t reset counter at byte 0 */
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
@@ -318,12 +321,15 @@ void serial_receive_byte (RingBuf *rb, StateMachine *sm, uint8_t byte)
     sm_process_byte(sm, rb);
 }
 
-/* ── Copper-tape capacitive injection (80–150 ms pulse) ──────────────────── */
+/* ── SG90 servo button press ─────────────────────────────────────────────── */
 static void trigger_open_button (void)
 {
-    digitalWrite(PIN_TOUCH, HIGH);
+    analogWrite(PIN_SERVO, SERVO_PRESS);
+    delay(SERVO_TRAVEL_MS);
     delay(OPEN_PULSE_MS);
-    digitalWrite(PIN_TOUCH, LOW);
+    analogWrite(PIN_SERVO, SERVO_REST);
+    delay(SERVO_TRAVEL_MS);
+    analogWrite(PIN_SERVO, 0); /* stop PWM to prevent jitter at rest */
 }
 
 /* ── MQTT message callback ─────────────────────────────────────────────────── */
@@ -381,9 +387,12 @@ static void mqtt_connect (void)
 void setup (void)
 {
     pinMode(PIN_RS485_DE, OUTPUT);
-    pinMode(PIN_TOUCH, OUTPUT);
     digitalWrite(PIN_RS485_DE, LOW); /* start in RX mode */
-    digitalWrite(PIN_TOUCH, LOW);
+
+    analogWriteFreq(50);
+    analogWrite(PIN_SERVO, SERVO_REST);
+    delay(400); /* let servo reach rest position on boot */
+    analogWrite(PIN_SERVO, 0);
 
     Serial.begin(250000); /* RS-485 bus baud rate — exact on ESP8266 */
 
