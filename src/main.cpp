@@ -3,11 +3,16 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266mDNS.h>
 #include <PubSubClient.h>
+#include <Wire.h>
+#include <ets_sys.h>
+#include <twi.h>
 
 /* ── pin definitions ──────────────────────────────────────────────────────── */
 /* GPIO1=TX and GPIO3=RX are the RS-485 UART (Arduino Serial).               */
-#define PIN_RS485_DE 12 /* D6 → MAX485 DE + /RE       */
-#define PIN_SERVO    5  /* D1 → SG90 signal wire      */
+#define PIN_RS485_DE   12 /* D6 → MAX485 DE + /RE                    */
+#define PIN_I2C_SDA    4  /* D2 → ATA2508 SDA                        */
+#define PIN_I2C_SCL    5  /* D1 → ATA2508 SCL                        */
+#define PIN_TOUCH_NRST 14 /* D5 → ATA2508 NRST (active low, open-drain) */
 
 /* ── NA-DE V-BUS7 protocol constants ──────────────────────────────────────── */
 #define MY_ADDR      0x10
@@ -20,11 +25,21 @@
 #define CMD_RING       0xB0
 #define CMD_OPEN       0x92
 
-#define OPEN_PULSE_MS     100 /* button hold duration (ms)       */
-#define SERVO_REST        10  /* ~0°  — arm lifted off button    */
-#define SERVO_PRESS       110 /* ~90° — arm pressing button      */
-#define SERVO_TRAVEL_MS   500 /* SG90 travel time to full swing  */
-#define EEPROM_RESET_ADDR 0   /* uint32_t reset counter at byte 0 */
+#define EEPROM_RESET_ADDR 0 /* uint32_t reset counter at byte 0 */
+
+/* ── ATA2508 capacitive touch controller (I2C slave impersonation) ────────── */
+/* The intercom MCU polls the ATA2508 over I2C: it writes a register address
+   (0x75 = buttons 1-4, 0x76 = buttons 5-8), issues a STOP, then reads one byte
+   holding the pressed-button bitmask.  The OPEN button is bit 1 of 0x75; the
+   idle answer is 0x00.  To inject a press we hold the real controller in reset
+   so it lets go of the bus, and answer one 0x75 read ourselves. */
+#define TOUCH_I2C_ADDR   0x58 /* 7-bit address of the ATA2508           */
+#define TOUCH_I2C_PARK   0x7F /* reserved address parked on while idle  */
+#define TOUCH_REG_BTN_LO 0x75 /* buttons 1-4 bitmask register           */
+#define TOUCH_BTN_OPEN   0x02 /* OPEN button bit within TOUCH_REG_BTN_LO */
+#define TOUCH_I2C_HZ     100000
+#define OPEN_TIMEOUT_MS  500 /* give up if the master never polls us */
+#define SCL_SAMPLE_MS    300 /* window for the "is the master clocking?" probe */
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
 #ifndef WIFI_SSID
@@ -95,6 +110,11 @@ static volatile bool s_mode_all = false;
 static volatile bool s_reset_req = false;
 static uint8_t s_cmd_remaining = 0;
 static bool s_is_cmd_ring = false;
+
+/* touch-controller impersonation state — written from the I2C event task */
+static volatile uint8_t s_touch_reg = 0;       /* last register the master selected */
+static volatile bool s_touch_answered = false; /* the OPEN press has been served   */
+static bool s_i2c_started = false;
 
 
 struct __attribute__((packed)) Message
@@ -325,17 +345,136 @@ void serial_receive_byte (RingBuf *rb, StateMachine *sm, uint8_t byte)
     sm_process_byte(sm, rb);
 }
 
-/* ── SG90 servo button press ─────────────────────────────────────────────── */
+/* ── ATA2508 impersonation: I2C slave ─────────────────────────────────────── */
+
+/*
+ * Mask/unmask the pin's edge interrupt straight in the GPIO config register.
+ * The core's I2C-slave ISRs are attached once by Wire.onRequest() and cannot be
+ * re-attached after a detachInterrupt(), so this is how we keep the slave off
+ * the bus (and off the CPU) while the real controller is running.
+ */
+static void i2c_irq_enable (uint8_t pin, bool on)
+{
+    ETS_GPIO_INTR_DISABLE();
+    GPC(pin) &= ~(0xF << GPCI);
+    if (on)
+        GPC(pin) |= (CHANGE << GPCI);
+    GPIEC = (1 << pin); /* clear a pending interrupt for this pin */
+    ETS_GPIO_INTR_ENABLE();
+}
+
+/* Master finished a write — the payload is the register it wants to read next. */
+static void i2c_on_receive (int len)
+{
+    (void)len;
+    // while (Wire.available())
+    s_touch_reg = (uint8_t)Wire.read();
+}
+
+/* Master issued a read — report the OPEN button once, then nothing pressed.
+   Runs from the SDK event task while the ISR stretches the clock, so it must
+   stay short: no logging, no MQTT. */
+static void i2c_on_request (void)
+{
+    uint8_t value = 0x00;
+
+    if (!s_touch_answered && s_touch_reg == TOUCH_REG_BTN_LO)
+    {
+        value = TOUCH_BTN_OPEN;
+        s_touch_answered = true;
+    }
+    Wire.write(value);
+}
+
+static void i2c_slave_enable (bool on)
+{
+    if (!s_i2c_started)
+        return;
+
+    twi_setAddress(on ? TOUCH_I2C_ADDR : TOUCH_I2C_PARK);
+    i2c_irq_enable(PIN_I2C_SDA, on);
+    i2c_irq_enable(PIN_I2C_SCL, on);
+}
+
+/* Bring the slave up once at boot, parked off the bus. */
+static void i2c_slave_init (void)
+{
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, TOUCH_I2C_ADDR);
+    Wire.setClock(TOUCH_I2C_HZ);
+    Wire.onReceive(i2c_on_receive);
+    Wire.onRequest(i2c_on_request); /* attaches the SDA/SCL edge ISRs */
+    s_i2c_started = true;
+    i2c_slave_enable(false);
+}
+
+/*
+ * Diagnostic: count SCL transitions over `ms` by polling the pin.  Reads only —
+ * no interrupts touched, no bus participation.  Tells us whether the ESP is
+ * electrically seeing the master's clock at all.  Delete once the trigger works.
+ */
+static uint32_t scl_edges (uint32_t ms)
+{
+    uint32_t t = millis();
+    uint32_t n = 0;
+    int last = digitalRead(PIN_I2C_SCL);
+
+    while ((millis() - t) < ms)
+    {
+        int now = digitalRead(PIN_I2C_SCL);
+        if (now != last)
+        {
+            n++;
+            last = now;
+        }
+        optimistic_yield(1000);
+    }
+    return n;
+}
+
+/* Readback of a pin's GPIO interrupt-type field — proves the unmask took. */
+static inline uint8_t gpc_int_mode (uint8_t pin)
+{
+    return (GPC(pin) >> GPCI) & 0xF;
+}
+
+/* ── Open door: impersonate an OPEN button press on the touch controller ──── */
 static void trigger_open_button (void)
 {
-    char message[24] = {0};
-    analogWrite(PIN_SERVO, SERVO_PRESS);
-    delay(SERVO_TRAVEL_MS);
-    delay(OPEN_PULSE_MS);
-    analogWrite(PIN_SERVO, SERVO_REST);
-    delay(SERVO_TRAVEL_MS);
-    analogWrite(PIN_SERVO, 0); /* stop PWM to prevent jitter at rest */
-    snprintf(message, sizeof(message), "Open button triggered");
+    char message[96] = {0};
+    uint32_t t, edges;
+    uint8_t gpc_sda, gpc_scl;
+
+    /* Answer as 0x58 before resetting the real controller, not after: a poll
+       that nobody ACKs can make the master's driver drop the device for good.
+       During the overlap both parts ACK and both report "no button", which the
+       bus resolves as a wired-AND. */
+    s_touch_reg = 0;
+    s_touch_answered = false;
+    i2c_slave_enable(true);
+    gpc_sda = gpc_int_mode(PIN_I2C_SDA); /* sampled while enabled, not after */
+    gpc_scl = gpc_int_mode(PIN_I2C_SCL);
+
+    digitalWrite(PIN_TOUCH_NRST, LOW);
+    pinMode(PIN_TOUCH_NRST, OUTPUT);
+
+    edges = scl_edges(SCL_SAMPLE_MS);
+
+    t = millis();
+    while (!s_touch_answered && (millis() - t) < OPEN_TIMEOUT_MS)
+        delay(1); /* yields so the I2C event task can run */
+
+    i2c_slave_enable(false);
+    pinMode(PIN_TOUCH_NRST, INPUT); /* release reset — controller runs again */
+
+    snprintf(message,
+             sizeof(message),
+             "Open %s (scl edges %u/%ums, gpc sda %u scl %u, last reg %02X)",
+             s_touch_answered ? "injected" : "timed out",
+             edges,
+             SCL_SAMPLE_MS,
+             gpc_sda,
+             gpc_scl,
+             s_touch_reg);
     s_mqtt.publish(TOPIC_STATUS, message);
 }
 
@@ -444,10 +583,9 @@ void setup (void)
     pinMode(PIN_RS485_DE, OUTPUT);
     digitalWrite(PIN_RS485_DE, LOW); /* start in RX mode */
 
-    analogWriteFreq(50);
-    analogWrite(PIN_SERVO, SERVO_REST);
-    delay(400); /* let servo reach rest position on boot */
-    analogWrite(PIN_SERVO, 0);
+    /* leave NRST high-Z so the touch controller boots and runs normally */
+    pinMode(PIN_TOUCH_NRST, INPUT);
+    i2c_slave_init();
 
     Serial.begin(250000); /* RS-485 bus baud rate — exact on ESP8266 */
 
