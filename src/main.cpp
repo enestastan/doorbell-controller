@@ -3,9 +3,6 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266mDNS.h>
 #include <PubSubClient.h>
-#include <Wire.h>
-#include <ets_sys.h>
-#include <twi.h>
 
 /* ── pin definitions ──────────────────────────────────────────────────────── */
 /* GPIO1=TX and GPIO3=RX are the RS-485 UART (Arduino Serial).               */
@@ -33,13 +30,24 @@
    holding the pressed-button bitmask.  The OPEN button is bit 1 of 0x75; the
    idle answer is 0x00.  To inject a press we hold the real controller in reset
    so it lets go of the bus, and answer one 0x75 read ourselves. */
-#define TOUCH_I2C_ADDR   0x58 /* 7-bit address of the ATA2508           */
-#define TOUCH_I2C_PARK   0x7F /* reserved address parked on while idle  */
-#define TOUCH_REG_BTN_LO 0x75 /* buttons 1-4 bitmask register           */
+#define TOUCH_I2C_ADDR   0x58 /* 7-bit address of the ATA2508            */
+#define TOUCH_REG_BTN_LO 0x75 /* buttons 1-4 bitmask register            */
 #define TOUCH_BTN_OPEN   0x02 /* OPEN button bit within TOUCH_REG_BTN_LO */
-#define TOUCH_I2C_HZ     100000
-#define OPEN_TIMEOUT_MS  500 /* give up if the master never polls us */
-#define SCL_SAMPLE_MS    300 /* window for the "is the master clocking?" probe */
+#define OPEN_TIMEOUT_MS  1000 /* ~3 poll cycles at the observed 268 ms   */
+
+/* Bus-level shorthands.  We only ever pull SDA low or let it float; SCL is
+   never driven, so we never stretch the clock. */
+#define SDA_BIT (1 << PIN_I2C_SDA)
+#define SCL_BIT (1 << PIN_I2C_SCL)
+
+#define SDA_PULL_LOW() (GPES = SDA_BIT) /* enable output; the latch holds 0 */
+#define SDA_RELEASE()  (GPEC = SDA_BIT) /* back to input; bus pull-up wins  */
+
+/* Hang guard for an edge wait, roughly 100 us at either CPU clock.  Counted in
+   loop iterations rather than ccount() reads: polling the cycle counter every
+   spin would double how long it takes us to notice an edge, and the master only
+   gives us ~5 us of SCL low to put the next bit on the bus. */
+#define I2C_EDGE_TIMEOUT_SPINS ((F_CPU / 1000000UL) * 20UL)
 
 /* ── WiFi / MQTT configuration (values injected from secrets.ini) ─────────── */
 #ifndef WIFI_SSID
@@ -111,11 +119,8 @@ static volatile bool s_reset_req = false;
 static uint8_t s_cmd_remaining = 0;
 static bool s_is_cmd_ring = false;
 
-/* touch-controller impersonation state — written from the I2C event task */
-static volatile uint8_t s_touch_reg = 0;       /* last register the master selected */
-static volatile bool s_touch_answered = false; /* the OPEN press has been served   */
-static bool s_i2c_started = false;
-
+/* register the master last selected, carried between transactions */
+static uint8_t s_touch_reg = 0;
 
 struct __attribute__((packed)) Message
 {
@@ -345,136 +350,208 @@ void serial_receive_byte (RingBuf *rb, StateMachine *sm, uint8_t byte)
     sm_process_byte(sm, rb);
 }
 
-/* ── ATA2508 impersonation: I2C slave ─────────────────────────────────────── */
-
+/* ── ATA2508 impersonation: polled I2C slave ──────────────────────────────── */
 /*
- * Mask/unmask the pin's edge interrupt straight in the GPIO config register.
- * The core's I2C-slave ISRs are attached once by Wire.onRequest() and cannot be
- * re-attached after a detachInterrupt(), so this is how we keep the slave off
- * the bus (and off the CPU) while the real controller is running.
+ * The ESP8266 has no I2C slave peripheral, and the core's software slave
+ * reconstructs the bus from GPIO edge interrupts — roughly 2-4 us of interrupt
+ * entry and dispatch against a 5 us half-period at 100 kHz, with WiFi ISRs
+ * preempting on top.  One missed SCL edge desyncs the bit counter and the
+ * address never matches, which is what it did here.
+ *
+ * We hold NRST low and block for the whole open window anyway, so there is
+ * nothing else for the CPU to do: poll the lines instead.  A GPI read is a few
+ * cycles against a 10 us bit period, and the transaction runs with interrupts
+ * off so nothing can preempt us mid-byte.  Everything on this path is IRAM_ATTR
+ * so a flash cache miss cannot stall us either.
  */
-static void i2c_irq_enable (uint8_t pin, bool on)
-{
-    ETS_GPIO_INTR_DISABLE();
-    GPC(pin) &= ~(0xF << GPCI);
-    if (on)
-        GPC(pin) |= (CHANGE << GPCI);
-    GPIEC = (1 << pin); /* clear a pending interrupt for this pin */
-    ETS_GPIO_INTR_ENABLE();
-}
 
-/* Master finished a write — the payload is the register it wants to read next. */
-static void i2c_on_receive (int len)
+/* Spin until SCL reaches `level`.  False on timeout — the caller abandons the
+   transaction and picks up the next poll cycle. */
+static bool IRAM_ATTR i2c_wait_scl (bool level)
 {
-    (void)len;
-    // while (Wire.available())
-    s_touch_reg = (uint8_t)Wire.read();
-}
+    uint32_t want = level ? SCL_BIT : 0;
+    uint32_t spins = I2C_EDGE_TIMEOUT_SPINS;
 
-/* Master issued a read — report the OPEN button once, then nothing pressed.
-   Runs from the SDK event task while the ISR stretches the clock, so it must
-   stay short: no logging, no MQTT. */
-static void i2c_on_request (void)
-{
-    uint8_t value = 0x00;
-
-    if (!s_touch_answered && s_touch_reg == TOUCH_REG_BTN_LO)
+    while ((GPI & SCL_BIT) != want)
     {
-        value = TOUCH_BTN_OPEN;
-        s_touch_answered = true;
+        if (--spins == 0)
+            return false;
     }
-    Wire.write(value);
+    return true;
 }
 
-static void i2c_slave_enable (bool on)
+/* Sample 8 bits MSB-first on SCL rising edges.  Enters and leaves with SCL low. */
+static bool IRAM_ATTR i2c_read_byte (uint8_t *out)
 {
-    if (!s_i2c_started)
-        return;
+    uint8_t v = 0;
 
-    twi_setAddress(on ? TOUCH_I2C_ADDR : TOUCH_I2C_PARK);
-    i2c_irq_enable(PIN_I2C_SDA, on);
-    i2c_irq_enable(PIN_I2C_SCL, on);
+    for (uint8_t i = 0; i < 8; i++)
+    {
+        if (!i2c_wait_scl(true))
+            return false;
+        v = (uint8_t)((v << 1) | ((GPI & SDA_BIT) ? 1 : 0));
+        if (!i2c_wait_scl(false))
+            return false;
+    }
+    *out = v;
+    return true;
 }
 
-/* Bring the slave up once at boot, parked off the bus. */
-static void i2c_slave_init (void)
+/* Pull SDA low for one clock to ACK.  Entered with SCL low. */
+static bool IRAM_ATTR i2c_send_ack (void)
 {
-    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, TOUCH_I2C_ADDR);
-    Wire.setClock(TOUCH_I2C_HZ);
-    Wire.onReceive(i2c_on_receive);
-    Wire.onRequest(i2c_on_request); /* attaches the SDA/SCL edge ISRs */
-    s_i2c_started = true;
-    i2c_slave_enable(false);
+    bool ok;
+
+    SDA_PULL_LOW();
+    ok = i2c_wait_scl(true) && i2c_wait_scl(false);
+    SDA_RELEASE();
+    return ok;
 }
 
 /*
- * Diagnostic: count SCL transitions over `ms` by polling the pin.  Reads only —
- * no interrupts touched, no bus participation.  Tells us whether the ESP is
- * electrically seeing the master's clock at all.  Delete once the trigger works.
+ * ACK the address byte and immediately shift out `v`, MSB first.  These are one
+ * function on purpose.  Previously the ACK helper ended with SDA_RELEASE() and
+ * the caller then computed the value and called a separate writer; that cost
+ * ~6 us against a ~5 us SCL low period, so bit 7 reached the bus after the
+ * master had already sampled it and it read 0x82 instead of 0x02.  Here nothing
+ * happens between the ACK clock falling and bit 7 being driven — and since bit 7
+ * of every answer we send is 0, SDA simply stays low from the ACK.
  */
-static uint32_t scl_edges (uint32_t ms)
+static bool IRAM_ATTR i2c_ack_and_send (uint8_t v)
 {
-    uint32_t t = millis();
-    uint32_t n = 0;
-    int last = digitalRead(PIN_I2C_SCL);
-
-    while ((millis() - t) < ms)
+    SDA_PULL_LOW(); /* ACK the address */
+    if (!i2c_wait_scl(true) || !i2c_wait_scl(false))
     {
-        int now = digitalRead(PIN_I2C_SCL);
-        if (now != last)
+        SDA_RELEASE();
+        return false;
+    }
+
+    for (uint8_t i = 0; i < 8; i++)
+    {
+        if (v & 0x80)
+            SDA_RELEASE();
+        else
+            SDA_PULL_LOW();
+        v = (uint8_t)(v << 1);
+
+        if (!i2c_wait_scl(true) || !i2c_wait_scl(false))
         {
-            n++;
-            last = now;
+            SDA_RELEASE();
+            return false;
         }
-        optimistic_yield(1000);
     }
-    return n;
+
+    SDA_RELEASE(); /* let the master clock its ACK/NACK */
+    return i2c_wait_scl(true) && i2c_wait_scl(false);
 }
 
-/* Readback of a pin's GPIO interrupt-type field — proves the unmask took. */
-static inline uint8_t gpc_int_mode (uint8_t pin)
+/*
+ * Handle one transaction, entered immediately after a START with SCL still
+ * high.  Returns true if we just served a read of TOUCH_REG_BTN_LO, i.e. the
+ * master has taken the OPEN press.  Runs with interrupts disabled.
+ */
+static bool IRAM_ATTR i2c_transaction (void)
 {
-    return (GPC(pin) >> GPCI) & 0xF;
+    uint8_t addr, reg;
+
+    if (!i2c_wait_scl(false)) /* end of the START condition */
+        return false;
+    if (!i2c_read_byte(&addr))
+        return false;
+    if ((addr & 0xFE) != (TOUCH_I2C_ADDR << 1))
+        return false; /* not for us */
+    if (addr & 0x01)  /* read: answer for the register selected last time */
+    {
+        /* worked out before the ACK so the critical path carries no arithmetic */
+        uint8_t value = (s_touch_reg == TOUCH_REG_BTN_LO) ? TOUCH_BTN_OPEN : 0x00;
+
+        if (!i2c_ack_and_send(value))
+            return false;
+        return value == TOUCH_BTN_OPEN;
+    }
+
+    /* write: the payload is the register the master will read next */
+    if (!i2c_send_ack())
+        return false;
+    if (!i2c_read_byte(&reg))
+        return false;
+    s_touch_reg = reg;
+    i2c_send_ack();
+    return false;
+}
+
+/*
+ * Wait for a START.  Requires an idle bus first so that SDA changes in the
+ * middle of a byte are not mistaken for one.  Interrupts stay enabled here —
+ * this waits up to a full poll period.
+ */
+static bool IRAM_ATTR i2c_wait_start (uint32_t t0, uint32_t timeout_ms)
+{
+    uint32_t spins = 0;
+
+    while ((GPI & (SDA_BIT | SCL_BIT)) != (SDA_BIT | SCL_BIT))
+    {
+        if ((++spins & 0x3FF) == 0 && (millis() - t0) >= timeout_ms)
+            return false;
+    }
+
+    for (;;)
+    {
+        uint32_t g = GPI; /* one read, so SDA and SCL are sampled together */
+
+        if (!(g & SDA_BIT))
+            return (g & SCL_BIT) != 0; /* SDA fell: a START if SCL was still high */
+        if ((++spins & 0x3FF) == 0 && (millis() - t0) >= timeout_ms)
+            return false;
+    }
+}
+
+/* Serve poll cycles until the OPEN press has been taken, or we give up. */
+static bool i2c_serve (uint32_t timeout_ms)
+{
+    uint32_t t0 = millis();
+
+    s_touch_reg = 0;
+    while ((millis() - t0) < timeout_ms)
+    {
+        if (!i2c_wait_start(t0, timeout_ms))
+            return false;
+
+        noInterrupts();
+        bool answered = i2c_transaction();
+        interrupts();
+
+        if (answered)
+            return true;
+    }
+    return false;
+}
+
+/* SDA idles as an input; the output latch is parked low so enabling the driver
+   is all it takes to pull the line down.  No internal pull-ups — the bus is 5 V
+   and has its own. */
+static void i2c_bus_init (void)
+{
+    GPOC = SDA_BIT;
+    pinMode(PIN_I2C_SDA, INPUT);
+    pinMode(PIN_I2C_SCL, INPUT);
 }
 
 /* ── Open door: impersonate an OPEN button press on the touch controller ──── */
 static void trigger_open_button (void)
 {
-    char message[96] = {0};
-    uint32_t t, edges;
-    uint8_t gpc_sda, gpc_scl;
+    char message[64] = {0};
+    bool ok;
 
-    /* Answer as 0x58 before resetting the real controller, not after: a poll
-       that nobody ACKs can make the master's driver drop the device for good.
-       During the overlap both parts ACK and both report "no button", which the
-       bus resolves as a wired-AND. */
-    s_touch_reg = 0;
-    s_touch_answered = false;
-    i2c_slave_enable(true);
-    gpc_sda = gpc_int_mode(PIN_I2C_SDA); /* sampled while enabled, not after */
-    gpc_scl = gpc_int_mode(PIN_I2C_SCL);
-
+    /* hold the real controller in reset so it lets go of the bus */
     digitalWrite(PIN_TOUCH_NRST, LOW);
     pinMode(PIN_TOUCH_NRST, OUTPUT);
 
-    edges = scl_edges(SCL_SAMPLE_MS);
+    ok = i2c_serve(OPEN_TIMEOUT_MS);
 
-    t = millis();
-    while (!s_touch_answered && (millis() - t) < OPEN_TIMEOUT_MS)
-        delay(1); /* yields so the I2C event task can run */
-
-    i2c_slave_enable(false);
     pinMode(PIN_TOUCH_NRST, INPUT); /* release reset — controller runs again */
 
-    snprintf(message,
-             sizeof(message),
-             "Open %s (scl edges %u/%ums, gpc sda %u scl %u, last reg %02X)",
-             s_touch_answered ? "injected" : "timed out",
-             edges,
-             SCL_SAMPLE_MS,
-             gpc_sda,
-             gpc_scl,
-             s_touch_reg);
+    snprintf(message, sizeof(message), "Open %s", ok ? "triggered" : "timed out");
     s_mqtt.publish(TOPIC_STATUS, message);
 }
 
@@ -585,7 +662,7 @@ void setup (void)
 
     /* leave NRST high-Z so the touch controller boots and runs normally */
     pinMode(PIN_TOUCH_NRST, INPUT);
-    i2c_slave_init();
+    i2c_bus_init();
 
     Serial.begin(250000); /* RS-485 bus baud rate — exact on ESP8266 */
 

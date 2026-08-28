@@ -85,13 +85,21 @@ All firmware lives in `src/main.cpp`. Key components:
 ### Open Door Mechanism (ATA2508 I2C impersonation)
 Publishing to `intercom/open` sets `s_open_req = true`. The main `loop()` checks this flag and calls `trigger_open_button()`.
 
-The intercom MCU polls the ATA2508 capacitive touch controller (7-bit address `0x58`) over I2C at 100 kHz: it writes a register address, issues a STOP, then reads one byte holding the pressed-button bitmask. Register `0x75` covers buttons 1-4, `0x76` covers buttons 5-8. The OPEN button is bit 1 (`0x02`) of register `0x75`; the idle answer is `0x00`.
+The intercom MCU polls the ATA2508 capacitive touch controller over I2C at 100 kHz every ~268 ms: it writes a register address, issues a STOP, then reads one byte holding the pressed-button bitmask. Register `0x75` covers buttons 1-4, `0x76` covers buttons 5-8. The OPEN button is bit 1 (`0x02`) of `0x75`; the idle answer is `0x00`. The 7-bit address is `0x58`, i.e. `0xB0`/`0xB1` on the wire.
 
-`trigger_open_button()` drives `PIN_TOUCH_NRST` (GPIO14 / D5) LOW so the real controller lets go of the bus, enables the slave on `0x58`, answers a single `0x75` read with `0x02`, then parks the address and releases NRST. It publishes the result to `intercom/status`.
+`trigger_open_button()` drives `PIN_TOUCH_NRST` (GPIO14 / D5) LOW so the real controller lets go of the bus, calls `i2c_serve()` to answer one `0x75` read with `0x02`, then releases NRST. The master sees the button released again on its next poll, once the real controller is back.
 
-Slave implementation notes:
-- Uses the ESP8266 Arduino core's built-in I2C slave (`Wire.begin(sda, scl, address)` + `onReceive`/`onRequest`) on `PIN_I2C_SDA` (GPIO4 / D2) and `PIN_I2C_SCL` (GPIO5 / D1). It is bit-banged on GPIO edge interrupts; the core clock-stretches SCL while the `onRequest` callback runs in the SDK event task, so that callback must stay short (no logging, no MQTT).
-- `i2c_slave_init()` runs once at boot and leaves the slave parked: address set to the reserved `0x7F` and both pin interrupts masked. The core's slave ISRs are attached once and cannot be re-attached after `detachInterrupt()`, so `i2c_irq_enable()` masks/unmasks the pin's edge interrupt directly in `GPC(pin)`. The NodeMCU is therefore off the bus, and off the CPU, except during an open.
+**The slave is bit-banged and polled, not interrupt-driven.** The ESP8266 has no I2C slave peripheral, and the Arduino core's software slave (`Wire.begin(sda, scl, addr)`) rebuilds the bus from GPIO edge interrupts. That was tried first and never matched the address once: interrupt entry plus the core's dispatcher costs ~2-4 µs against a 5 µs half-period at 100 kHz, with WiFi ISRs preempting on top, and a single missed SCL edge desyncs the bit counter. Do not go back to it.
+
+Since we hold NRST and block for the whole open window anyway, the CPU has nothing else to do:
+- `i2c_wait_start()` polls `GPI` for SDA falling while SCL is high, after first requiring an idle bus. Interrupts stay enabled — this waits up to a full poll period.
+- `i2c_transaction()` then runs with interrupts **disabled** so nothing preempts it mid-byte. It reads the address, ACKs if it matches `0x58`, and either takes the register byte (write) or answers it (read).
+- The ACK and the answer byte live in one function, `i2c_ack_and_send()`. **Do not split them.** They were separate at first, with the ACK helper ending in `SDA_RELEASE()` and the caller then computing the value and calling a writer; that burned ~9 µs against a ~5 µs SCL low period, so bit 7 landed after the master had sampled it and the master read `0x82` instead of `0x02`. Merged, SDA simply stays low from the ACK into bit 7 — every answer we send has bit 7 clear, so nothing has to move. Verified on a logic capture: bits are driven ~1 µs after each falling edge, and the frame decodes as a single clean `0x02`.
+- Everything on the path is `IRAM_ATTR` so a flash cache miss cannot stall a byte.
+- Every edge wait is bounded by `I2C_EDGE_TIMEOUT_CYCLES` (100 µs, 20x the half-period). A corrupted transaction is simply abandoned and the next poll cycle is caught instead; `OPEN_TIMEOUT_MS` (1000 ms) allows about three attempts.
+- SCL is never driven, so the clock is never stretched. SDA is open-drain: the output latch is parked low by `i2c_bus_init()`, so `SDA_PULL_LOW()` only has to enable the driver and `SDA_RELEASE()` only has to disable it. No internal pull-ups — the bus is 5 V and has its own.
+
+The master tolerates NACKs: it keeps polling on its timer the whole time the controller is held in reset, so there is no need to cover every transaction in a cycle.
 
 ### Protocol Details
 See `nade_vbus_protocol.md` for the full reverse-engineered protocol reference including frame formats, timing, address map, and hardware wiring. Key facts:
