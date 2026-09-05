@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266mDNS.h>
@@ -59,11 +60,16 @@
 #ifndef MQTT_HOST
 #error "MQTT_HOST not defined — copy secrets.ini.example to secrets.ini"
 #endif
+#ifndef OTA_PASS
+#error "OTA_PASS not defined — copy secrets.ini.example to secrets.ini"
+#endif
 
 static const char *s_wifi_ssid = WIFI_SSID;
 static const char *s_wifi_pass = WIFI_PASS;
 /* MQTT_HOST may be a literal IP or an mDNS name (e.g. "mydevice" / "mydevice.local") */
 static const char *s_mqtt_host = MQTT_HOST;
+/* password espota.py must present before we accept a firmware image */
+static const char *s_ota_pass = OTA_PASS;
 static const int MQTT_PORT = 1883;
 static const char *MQTT_ID = "intercom";
 
@@ -116,6 +122,7 @@ static volatile bool s_open_req = false;
 static volatile bool s_history_req = false;
 static volatile bool s_mode_all = false;
 static volatile bool s_reset_req = false;
+static bool s_ota_active = false;
 static uint8_t s_cmd_remaining = 0;
 static bool s_is_cmd_ring = false;
 
@@ -589,6 +596,48 @@ static void mqtt_cb (char *topic, byte *payload, unsigned int plen)
     }
 }
 
+/* ── OTA update ───────────────────────────────────────────────────────────── */
+/* espota.py (PlatformIO's "espota" upload protocol) pushes a new image to port
+   8266; the Updater writes it into the free half of the flash and eboot swaps
+   it in on the reboot below.  The device is reachable as "intercom.local"
+   because wifi_connect() already registers that name with the mDNS responder,
+   so ArduinoOTA.begin(false) is told not to touch mDNS itself — it would tear
+   that responder down and rebuild it.  We lose only the _arduino._tcp
+   advertisement, which nothing here uses.
+
+   There is no serial console (GPIO1/GPIO3 are the RS-485 bus), so progress is
+   reported over MQTT.  Once an update starts, ArduinoOTA.handle() blocks until
+   it finishes or fails, so nothing else in loop() runs meanwhile. */
+static void ota_init (void)
+{
+    ArduinoOTA.setHostname(MQTT_ID);
+    ArduinoOTA.setPassword(s_ota_pass);
+
+    ArduinoOTA.onStart([]() {
+        s_ota_active = true;
+        /* drop a queued open: trigger_open_button() blocks for up to a second
+           with interrupts off, which would stall the transfer mid-image */
+        s_open_req = false;
+        s_mqtt.publish(TOPIC_STATUS, "OTA started");
+        s_mqtt.loop(); /* flush before the transfer takes over the CPU */
+    });
+
+    ArduinoOTA.onEnd([]() {
+        s_mqtt.publish(TOPIC_STATUS, "OTA complete — rebooting");
+        s_mqtt.loop();
+    });
+
+    ArduinoOTA.onError([](ota_error_t error) {
+        char message[48] = {0};
+        snprintf(message, sizeof(message), "OTA failed (error %u)", (unsigned)error);
+        s_ota_active = false;
+        s_mqtt.publish(TOPIC_STATUS, message);
+    });
+
+    /* false: we manage mDNS ourselves in wifi_connect() */
+    ArduinoOTA.begin(false);
+}
+
 /* ── WiFi connect (blocks up to 15 s) ────────────────────────────────────── */
 static void wifi_connect (void)
 {
@@ -604,6 +653,7 @@ static void wifi_connect (void)
     {
         MDNS.end();
         MDNS.begin(MQTT_ID);
+        ota_init();
     }
 }
 
@@ -692,6 +742,8 @@ void setup (void)
 /* ── Arduino loop ─────────────────────────────────────────────────────────── */
 void loop (void)
 {
+    ArduinoOTA.handle(); /* returns at once unless an update is in flight */
+
     if (WiFi.status() != WL_CONNECTED)
         wifi_connect();
     MDNS.update();
@@ -705,7 +757,7 @@ void loop (void)
         serial_receive_byte(&rb, &sm, (uint8_t)Serial.read());
     }
 
-    if (s_open_req)
+    if (s_open_req && !s_ota_active)
     {
         trigger_open_button();
         s_open_req = false;
